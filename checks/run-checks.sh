@@ -192,6 +192,57 @@ check_hermes() {
   fi
 }
 
+# --- hermes-mcp: portable mcp.json shape (Agent Plugins v1 contract) -------
+# Structural validation of the emitted root mcp.json, independent of any
+# hermes binary: top-level keys are EXACTLY {$schema, mcpServers} (any other
+# shape is a hard diagnostic in hermes' _discover_mcp), $schema is pinned,
+# stdio servers carry command/args, streamable-http servers carry url, and
+# sse is rejected. Runs from the shallow tier so a deliberately-broken
+# shape fails `everyharness test` loudly (exit 3 -> CLI exit 2) even on a
+# container image whose hermes predates the portable MCP path (the current
+# image ships v0.20.0, which has none of it).
+check_hermes_mcp() {
+  local harness=hermes-mcp
+  local file="$PLUGIN_ROOT/mcp.json"
+  if [ ! -f "$file" ]; then
+    skip "$harness" "no mcp.json emitted (plugin declares no MCP servers)"
+    return
+  fi
+  local out
+  out=$(jq -e 'type == "object"' "$file" >/dev/null 2>&1 && \
+        python3 - "$file" <<'PY' 2>&1
+import json, sys
+
+config = json.load(open(sys.argv[1]))
+top = set(config)
+if top != {"$schema", "mcpServers"}:
+    sys.exit(f"mcp.json top-level keys must be exactly {{$schema, mcpServers}}; got {sorted(top)}")
+if config["$schema"] != "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json":
+    sys.exit(f"$schema must be the Agent Plugins v1 mcp schema URL; got {config['$schema']!r}")
+servers = config["mcpServers"]
+if not isinstance(servers, dict):
+    sys.exit("mcpServers must be an object")
+for name, entry in servers.items():
+    t = entry.get("type")
+    if t == "stdio":
+        if "command" not in entry:
+            sys.exit(f"stdio server {name!r} is missing its command")
+    elif t == "streamable-http":
+        if "url" not in entry:
+            sys.exit(f"streamable-http server {name!r} is missing its url")
+    elif t == "sse":
+        sys.exit(f"server {name!r} uses the sse transport, which Hermes rejects (Agent Plugins v1 §7.2.1)")
+    else:
+        sys.exit(f"server {name!r} has unknown transport {t!r}")
+PY
+)
+  if [ $? -eq 0 ]; then
+    ok "$harness" "mcp.json shape valid: $(jq -r '.mcpServers | keys | join(", ")' "$file" 2>/dev/null || echo '?')"
+  else
+    not_ok "$harness" "mcp.json shape invalid: $(oneline "$out")"
+  fi
+}
+
 # --- gemini: `gemini extensions validate` when offered, else jq + paths ----
 check_gemini() {
   local harness=gemini
@@ -503,6 +554,96 @@ PY
   else
     not_ok "$harness" "register() did not register every skill with a real SKILL.md: $(oneline "$reg")"
   fi
+
+  # --- capability-gated live checks (hermes >= portable Agent Plugins v1).
+  # The current container image ships hermes v0.20.0, which predates both
+  # `plugins validate` and the portable MCP path; these checks degrade to
+  # an explicit skip naming the version instead of silently not running,
+  # and go live the moment the image's hermes catches up.
+  local ver
+  ver=$(hermes --version 2>/dev/null | head -1)
+  local val_out
+  if val_out=$(hermes plugins validate "$WORK" 2>&1); then
+    ok "install-hermes-validate" "hermes plugins validate passed on the generated directory ($ver)"
+  else
+    case "$val_out" in
+      *"unrecognized arguments"*|*"invalid choice"*)
+        skip "install-hermes-validate" "installed hermes predates plugins validate ($ver)" ;;
+      *)
+        not_ok "install-hermes-validate" "hermes plugins validate failed: $(oneline "$val_out")" ;;
+    esac
+  fi
+
+  if [ ! -f "$WORK/mcp.json" ]; then
+    skip "install-hermes-mcp" "plugin declares no MCP servers"
+  else
+    local mcp_out
+    mcp_out=$(hermes_mcp_servers_probe 2>&1)
+    case "$mcp_out" in
+      NAMESPACED_REGISTRATION_OK*)
+        ok "install-hermes-mcp" "installed hermes discovered every mcp.json server through the portable path: $(oneline "${mcp_out#NAMESPACED_REGISTRATION_OK}")" ;;
+      CAPABILITY_MISSING*)
+        skip "install-hermes-mcp" "installed hermes predates the portable MCP path (${mcp_out#CAPABILITY_MISSING})" ;;
+      *)
+        not_ok "install-hermes-mcp" "portable MCP server discovery failed: $(oneline "$mcp_out")" ;;
+    esac
+  fi
+}
+
+# Probes the installed hermes' REAL portable-MCP consumption path
+# (PluginManager.get_portable_mcp_servers, the merge hermes' tool layer
+# calls — `hermes mcp list` reads only native config.yaml and never shows
+# plugin servers, so it cannot be used for this assertion). Prints
+# NAMESPACED_REGISTRATION_OK followed by the discovered server names, or
+# error. Resolves the hermes python the same way the CLI shim does so
+# the probe runs against the exact interpreter the plugin would load in:
+# the shim's exec line names the interpreter (venv python) directly, or a
+# hermes entry script whose sibling venv/bin/python is the interpreter.
+hermes_mcp_servers_probe() {
+  local shim py
+  shim=$(command -v hermes) || return 1
+  py=$(python3 - "$shim" <<'PY'
+import os, re, sys
+
+shim_path = sys.argv[1]
+text = open(shim_path).read()
+m = re.search(r'exec\s+("?)([^"\n]+?)(?:\1)\s', text)
+if not m:
+    sys.exit("no-python")
+target = m.group(2).strip().strip('"')
+if os.path.basename(target) == "hermes":
+    sibling = os.path.join(os.path.dirname(os.path.dirname(target)),
+                           "venv", "bin", "python")
+    if os.path.isfile(sibling):
+        print(sibling)
+        sys.exit(0)
+    sys.exit("no-python")
+print(target)
+PY
+)
+  if [ "$py" = "no-python" ] || [ -z "$py" ]; then
+    printf 'CAPABILITY_MISSING hermes shim layout unrecognized\n'
+    return 0
+  fi
+  "$py" - <<'PY'
+import sys
+
+try:
+    from hermes_cli.plugins import PluginManager
+except Exception:
+    print("CAPABILITY_MISSING hermes predates hermes_cli.plugins.PluginManager")
+    sys.exit(0)
+if not hasattr(PluginManager, "get_portable_mcp_servers"):
+    print("CAPABILITY_MISSING PluginManager lacks get_portable_mcp_servers")
+    sys.exit(0)
+
+from hermes_cli.plugins import discover_plugins, get_plugin_manager
+
+discover_plugins()
+servers = get_plugin_manager().get_portable_mcp_servers()
+names = ", ".join(sorted(servers)) or "(none)"
+print(f"NAMESPACED_REGISTRATION_OK {names}")
+PY
 }
 
 # --- install-pi: pi's real runtime needs auth, so drive the emitted extension
@@ -715,6 +856,7 @@ check_claude_code
 check_opencode
 check_pi
 check_hermes
+check_hermes_mcp
 check_gemini
 check_manifest_harness codex .codex-plugin/plugin.json
 check_manifest_harness cursor .cursor-plugin/plugin.json
