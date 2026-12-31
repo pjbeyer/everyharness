@@ -1,0 +1,21 @@
+checks/run-checks.sh
+  s_01a9184ed49de6::t_837ba9b9e630ca 212
+  s_01a9184ed49de6::t_9620abf9a64c54 238
+  s_01a9184ed49de6::t_1d7b87d8af0df0 815
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "development:1.7.6",
+  "base_commit_sha": "6665ab8c223665a133b7e924bb64456ab1bfa0f4",
+  "prompts": {},
+  "sessions": {
+    "s_01a9184ed49de6": {
+      "agent_id": {
+        "tool": "hermes",
+        "id": "local-2fe1a9c0a2df385809e93f171f3646de28868a1b2c7bb615a5ac607f5ec6377e",
+        "model": "smart-router"
+      },
+      "human_author": "Phil Beyer <6152278+pjbeyer@users.noreply.github.com>"
+    }
+  }
+}
