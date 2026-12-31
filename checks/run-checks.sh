@@ -209,7 +209,7 @@ check_hermes_mcp() {
     return
   fi
   local out
-  out=$(jq -e 'type == "object"' "$file" >/dev/null 2>&1 && \
+  if out=$(jq -e 'type == "object"' "$file" >/dev/null 2>&1 && \
         python3 - "$file" <<'PY' 2>&1
 import json, sys
 
@@ -235,8 +235,7 @@ for name, entry in servers.items():
     else:
         sys.exit(f"server {name!r} has unknown transport {t!r}")
 PY
-)
-  if [ $? -eq 0 ]; then
+  ); then
     ok "$harness" "mcp.json shape valid: $(jq -r '.mcpServers | keys | join(", ")' "$file" 2>/dev/null || echo '?')"
   else
     not_ok "$harness" "mcp.json shape invalid: $(oneline "$out")"
@@ -813,7 +812,7 @@ deep_checks() {
   trap 'rm -rf "$DEEP_TMP"' EXIT
   WORK="$DEEP_TMP/plugin-copy"
   NEUTRAL="$DEEP_TMP/neutral"
-  cp -r "$PLUGIN_ROOT" "$WORK"
+  cp -R "$PLUGIN_ROOT" "$WORK"
   # See rewrite_market_source_local() above: makes the copy installable
   # offline regardless of the configured marketplace.source. Must run before
   # the git snapshot below — codex/droid/hermes install by cloning it.
